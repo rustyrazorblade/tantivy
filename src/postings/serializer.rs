@@ -321,6 +321,34 @@ pub struct PostingsSerializer {
     term_has_freq: bool,
 }
 
+/// Returns the `(fieldnorm_id, term_freq)` pair of the doc with the highest
+/// `tf_factor` in the block.  The factor is computed once per doc.  When
+/// several docs have the same highest factor, the last one wins, as with
+/// `Iterator::max_by`.
+fn block_max_params(
+    bm25_weight: &Bm25Weight,
+    fieldnorm_reader: &FieldNormReader,
+    doc_ids: &[DocId],
+    term_freqs: &[u32],
+) -> (u8, u32) {
+    let mut best = (0u8, 0u32);
+    let mut best_score = Score::NEG_INFINITY;
+    let mut is_first = true;
+    for (&doc, &term_freq) in doc_ids.iter().zip(term_freqs) {
+        let fieldnorm_id = fieldnorm_reader.fieldnorm_id(doc);
+        let score = bm25_weight.tf_factor(fieldnorm_id, term_freq);
+        // `max_by` keeps the left side only if it is strictly greater; an
+        // unordered pair (NaN) counts as equal, so the right side wins.
+        let keep_best = !is_first && best_score.partial_cmp(&score) == Some(Ordering::Greater);
+        if !keep_best {
+            best = (fieldnorm_id, term_freq);
+            best_score = score;
+        }
+        is_first = false;
+    }
+    best
+}
+
 impl PostingsSerializer {
     /// Creates a new `PostingsSerializer`.
     /// * avg_fieldnorm - average field norm for the field being serialized.
@@ -403,24 +431,12 @@ impl PostingsSerializer {
             let mut blockwand_params = (0u8, 0u32);
             if let Some(bm25_weight) = self.bm25_weight.as_ref() {
                 if let Some(fieldnorm_reader) = self.fieldnorm_reader.as_ref() {
-                    let docs = self.block.doc_ids().iter().cloned();
-                    let term_freqs = self.block.term_freqs().iter().cloned();
-                    let fieldnorms = docs.map(|doc| fieldnorm_reader.fieldnorm_id(doc));
-                    blockwand_params = fieldnorms
-                        .zip(term_freqs)
-                        .max_by(
-                            |(left_fieldnorm_id, left_term_freq),
-                             (right_fieldnorm_id, right_term_freq)| {
-                                let left_score =
-                                    bm25_weight.tf_factor(*left_fieldnorm_id, *left_term_freq);
-                                let right_score =
-                                    bm25_weight.tf_factor(*right_fieldnorm_id, *right_term_freq);
-                                left_score
-                                    .partial_cmp(&right_score)
-                                    .unwrap_or(Ordering::Equal)
-                            },
-                        )
-                        .unwrap();
+                    blockwand_params = block_max_params(
+                        bm25_weight,
+                        fieldnorm_reader,
+                        self.block.doc_ids(),
+                        self.block.term_freqs(),
+                    );
                 }
             }
             let (fieldnorm_id, term_freq) = blockwand_params;
@@ -482,5 +498,130 @@ impl PostingsSerializer {
     fn clear(&mut self) {
         self.block.clear();
         self.last_doc_id_encoded = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cmp::Ordering;
+
+    use proptest::prelude::*;
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+
+    use super::block_max_params;
+    use crate::collector::TopDocs;
+    use crate::fieldnorm::FieldNormReader;
+    use crate::query::{Bm25Weight, BooleanQuery, Occur, Query, TermQuery};
+    use crate::schema::{IndexRecordOption, Schema, TEXT};
+    use crate::{DocId, Index, Term};
+
+    /// The block max as computed before it was done once per doc.
+    fn reference_block_max(
+        bm25_weight: &Bm25Weight,
+        fieldnorm_reader: &FieldNormReader,
+        doc_ids: &[DocId],
+        term_freqs: &[u32],
+    ) -> (u8, u32) {
+        let fieldnorms = doc_ids
+            .iter()
+            .map(|&doc| fieldnorm_reader.fieldnorm_id(doc));
+        fieldnorms
+            .zip(term_freqs.iter().cloned())
+            .max_by(|(left_id, left_tf), (right_id, right_tf)| {
+                let left_score = bm25_weight.tf_factor(*left_id, *left_tf);
+                let right_score = bm25_weight.tf_factor(*right_id, *right_tf);
+                left_score
+                    .partial_cmp(&right_score)
+                    .unwrap_or(Ordering::Equal)
+            })
+            .unwrap()
+    }
+
+    fn weight(avg_fieldnorm: f32) -> Bm25Weight {
+        Bm25Weight::for_one_term_without_explain(100, 10_000, avg_fieldnorm)
+    }
+
+    proptest! {
+        // Block lengths from 1 to 128, term frequencies and field lengths over
+        // the whole range, and few distinct values so that maxima tie often.
+        #[test]
+        fn test_block_max_equals_reference(
+            fieldnorms in prop::collection::vec(
+                prop_oneof![1u32..8, 1u32..100_000_000], 1..=128),
+            term_freqs in prop::collection::vec(
+                prop_oneof![1u32..4, 1u32..1_000_000], 128),
+            avg in 1.0f32..1000.0,
+        ) {
+            let fieldnorm_reader = FieldNormReader::for_test(&fieldnorms);
+            let doc_ids: Vec<DocId> = (0..fieldnorms.len() as u32).collect();
+            let term_freqs = &term_freqs[..doc_ids.len()];
+            let bm25_weight = weight(avg);
+            prop_assert_eq!(
+                block_max_params(&bm25_weight, &fieldnorm_reader, &doc_ids, term_freqs),
+                reference_block_max(&bm25_weight, &fieldnorm_reader, &doc_ids, term_freqs)
+            );
+        }
+    }
+
+    /// Docs with equal factors, with smaller ones before and after.
+    #[test]
+    fn test_block_max_equal_factors() {
+        let fieldnorm_reader = FieldNormReader::for_test(&[5, 5, 5, 1_000]);
+        let doc_ids = [0u32, 1, 2, 3];
+        let tfs = [4, 4, 4, 1];
+        let bm25_weight = weight(10.0);
+        assert_eq!(
+            block_max_params(&bm25_weight, &fieldnorm_reader, &doc_ids, &tfs),
+            reference_block_max(&bm25_weight, &fieldnorm_reader, &doc_ids, &tfs)
+        );
+    }
+
+    #[test]
+    fn test_block_max_single_doc() {
+        let fieldnorm_reader = FieldNormReader::for_test(&[7, 1_000]);
+        let params = block_max_params(&weight(50.0), &fieldnorm_reader, &[1], &[5]);
+        assert_eq!(params, (fieldnorm_reader.fieldnorm_id(1), 5));
+    }
+
+    /// Top-k through the block-max skip data equals the exhaustive ranking.
+    #[test]
+    fn test_top_k_equals_exhaustive() -> crate::Result<()> {
+        let mut schema_builder = Schema::builder();
+        let body = schema_builder.add_text_field("body", TEXT);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer = index.writer_for_tests()?;
+        let mut rng = StdRng::seed_from_u64(7);
+        let words = ["a", "b", "c", "d"];
+        let num_docs = 3_000;
+        for _ in 0..num_docs {
+            let len = rng.random_range(1..60);
+            let text: Vec<&str> = (0..len)
+                .map(|_| {
+                    let skewed = rng.random_range(0..words.len()) * rng.random_range(0..2);
+                    words[skewed]
+                })
+                .collect();
+            writer.add_document(doc!(body => text.join(" ")))?;
+        }
+        writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        let clauses: Vec<(Occur, Box<dyn Query>)> = ["a", "b", "c"]
+            .iter()
+            .map(|word| {
+                let term = Term::from_field_text(body, word);
+                let query: Box<dyn Query> =
+                    Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs));
+                (Occur::Should, query)
+            })
+            .collect();
+        let query = BooleanQuery::new(clauses);
+        let exhaustive =
+            searcher.search(&query, &TopDocs::with_limit(num_docs).order_by_score())?;
+        for k in [1, 5, 10, 50] {
+            let top_k = searcher.search(&query, &TopDocs::with_limit(k).order_by_score())?;
+            assert_eq!(top_k, exhaustive[..k]);
+        }
+        Ok(())
     }
 }
