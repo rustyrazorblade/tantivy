@@ -211,14 +211,15 @@ mod tests {
     type Segments = Vec<Vec<Vec<u8>>>;
     type Merged = Vec<(Vec<u8>, Vec<(usize, TermInfo)>)>;
 
-    /// The term info of `key` in segment `segment_ord`: it names both, so a merge that pairs a
-    /// term info with the wrong segment or the wrong term shows.
-    fn term_info(segment_ord: usize, key: &[u8]) -> TermInfo {
-        let key_hash = key.iter().fold(7usize, |h, b| h.wrapping_mul(31).wrapping_add(*b as usize));
+    /// The term info of the `index`-th key of segment `segment_ord`.  It names both, so a merge
+    /// that pairs a term info with the wrong segment or the wrong term shows.  The ranges are
+    /// contiguous, as the term info blocks of the sstable need.
+    fn term_info(segment_ord: usize, index: usize) -> TermInfo {
+        let width = segment_ord + 1;
         TermInfo {
-            doc_freq: segment_ord as u32,
-            postings_range: key_hash..key_hash + segment_ord,
-            positions_range: segment_ord..segment_ord + key.len(),
+            doc_freq: (segment_ord * 1_000 + index) as u32,
+            postings_range: index * width..(index + 1) * width,
+            positions_range: index * width * 2..(index + 1) * width * 2,
         }
     }
 
@@ -231,8 +232,8 @@ mod tests {
                 let path = PathBuf::from(format!("termdict-{segment_ord}"));
                 let write = directory.open_write(&path).unwrap();
                 let mut builder = TermDictionaryBuilder::create(write).unwrap();
-                for key in keys {
-                    builder.insert(key, &term_info(segment_ord, key)).unwrap();
+                for (index, key) in keys.iter().enumerate() {
+                    builder.insert(key, &term_info(segment_ord, index)).unwrap();
                 }
                 builder.finish().unwrap().terminate().unwrap();
                 TermDictionary::open(directory.open_read(&path).unwrap()).unwrap()
@@ -244,8 +245,8 @@ mod tests {
     fn model(segments: &Segments) -> Merged {
         let mut terms: BTreeMap<Vec<u8>, Vec<(usize, TermInfo)>> = BTreeMap::new();
         for (segment_ord, keys) in segments.iter().enumerate() {
-            for key in keys {
-                terms.entry(key.clone()).or_default().push((segment_ord, term_info(segment_ord, key)));
+            for (index, key) in keys.iter().enumerate() {
+                terms.entry(key.clone()).or_default().push((segment_ord, term_info(segment_ord, index)));
             }
         }
         terms.into_iter().collect()
