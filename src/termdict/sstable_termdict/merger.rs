@@ -44,7 +44,7 @@ fn compare_items(streamers: &[TermStreamer<'_>], a: &HeapItem, b: &HeapItem) -> 
                 key_a.cmp(key_b)
             }
         })
-        .then_with(|| a.segment_ord.cmp(&b.segment_ord))
+        .then_with(|| b.segment_ord.cmp(&a.segment_ord))
 }
 
 /// A binary min-heap of `HeapItem`, ordered by `compare_items`.  The order needs the streamers,
