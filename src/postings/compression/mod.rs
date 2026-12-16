@@ -113,7 +113,7 @@ impl BlockDecoder {
     #[inline]
     fn pad_after(&mut self, num_els: usize, padding: u32) {
         let stale_end = if padding == self.tail_padding {
-            self.dirty_len
+            self.dirty_len - 1
         } else {
             COMPRESSION_BLOCK_SIZE
         };
