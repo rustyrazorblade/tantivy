@@ -334,8 +334,11 @@ fn block_max_params(
     let mut best = (0u8, 0u32);
     let mut best_score = Score::NEG_INFINITY;
     let mut is_first = true;
+    let mut prev_doc = doc_ids.first().copied().unwrap_or(0);
     for (&doc, &term_freq) in doc_ids.iter().zip(term_freqs) {
-        let fieldnorm_id = fieldnorm_reader.fieldnorm_id(doc);
+        // NEGATIVE CONTROL: the previous doc's field length.
+        let fieldnorm_id = fieldnorm_reader.fieldnorm_id(prev_doc);
+        prev_doc = doc;
         let score = bm25_weight.tf_factor(fieldnorm_id, term_freq);
         // `max_by` keeps the left side only if it is strictly greater; an
         // unordered pair (NaN) counts as equal, so the right side wins.
