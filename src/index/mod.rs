@@ -11,6 +11,11 @@ mod segment_component;
 mod segment_id;
 mod segment_reader;
 
+#[cfg(test)]
+mod own_merge_support;
+#[cfg(test)]
+mod own_stacked_offsets;
+
 pub(crate) use self::index::{builtin_plugins, list_segment_files};
 pub use self::index::{Index, IndexBuilder};
 pub(crate) use self::index_meta::SegmentMetaInventory;
