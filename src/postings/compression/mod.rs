@@ -81,6 +81,12 @@ pub struct BlockDecoder {
     bitpacker: BitPacker4x,
     output: [u32; COMPRESSION_BLOCK_SIZE],
     pub output_len: usize,
+    /// The value of every slot in `output[dirty_len..]`.
+    tail_padding: u32,
+    /// The slots `output[..dirty_len]` may hold a value other than `tail_padding`; all the slots
+    /// after them hold it. A VInt decode writes the padding only over the slots that the last
+    /// decode wrote, instead of over all of `output`.
+    dirty_len: usize,
 }
 
 impl Default for BlockDecoder {
@@ -95,7 +101,27 @@ impl BlockDecoder {
             bitpacker: BitPacker4x::new(),
             output: [val; COMPRESSION_BLOCK_SIZE],
             output_len: 0,
+            tail_padding: val,
+            dirty_len: 0,
         }
+    }
+
+    /// Makes every slot from `num_els` on hold `padding`, and records that only the first
+    /// `num_els` slots may hold something else. It writes only the slots that do not hold
+    /// `padding` yet: those that the last decode wrote, or all of them if the padding value
+    /// changed.
+    #[inline]
+    fn pad_after(&mut self, num_els: usize, padding: u32) {
+        let stale_end = if padding == self.tail_padding {
+            self.dirty_len
+        } else {
+            COMPRESSION_BLOCK_SIZE
+        };
+        if num_els < stale_end {
+            self.output[num_els..stale_end].fill(padding);
+        }
+        self.tail_padding = padding;
+        self.dirty_len = num_els;
     }
 
     /// Decompress block of sorted integers.
@@ -113,6 +139,7 @@ impl BlockDecoder {
             let offset = std::num::NonZeroU32::new(offset).map(std::num::NonZeroU32::get);
 
             self.output_len = COMPRESSION_BLOCK_SIZE;
+            self.dirty_len = COMPRESSION_BLOCK_SIZE;
             self.bitpacker.decompress_strictly_sorted(
                 offset,
                 compressed_data,
@@ -121,6 +148,7 @@ impl BlockDecoder {
             )
         } else {
             self.output_len = COMPRESSION_BLOCK_SIZE;
+            self.dirty_len = COMPRESSION_BLOCK_SIZE;
             self.bitpacker
                 .decompress_sorted(offset, compressed_data, &mut self.output, num_bits)
         }
@@ -138,6 +166,7 @@ impl BlockDecoder {
         minus_one_encoded: bool,
     ) -> usize {
         self.output_len = COMPRESSION_BLOCK_SIZE;
+        self.dirty_len = COMPRESSION_BLOCK_SIZE;
         let res = self
             .bitpacker
             .decompress(compressed_data, &mut self.output, num_bits);
@@ -247,7 +276,7 @@ impl VIntDecoder for BlockDecoder {
         padding: u32,
     ) -> usize {
         self.output_len = num_els;
-        self.output.iter_mut().for_each(|el| *el = padding);
+        self.pad_after(num_els, padding);
         vint::uncompress_sorted(compressed_data, &mut self.output[..num_els], offset)
     }
 
@@ -258,18 +287,22 @@ impl VIntDecoder for BlockDecoder {
         padding: u32,
     ) -> usize {
         self.output_len = num_els;
-        self.output.iter_mut().for_each(|el| *el = padding);
+        self.pad_after(num_els, padding);
         vint::uncompress_unsorted(compressed_data, &mut self.output[..num_els])
     }
 
     fn uncompress_vint_unsorted_until_end(&mut self, compressed_data: &[u8]) {
         let num_els = vint::uncompress_unsorted_until_end(compressed_data, &mut self.output);
         self.output_len = num_els;
+        // The slots after `num_els` keep their values.
+        self.dirty_len = self.dirty_len.max(num_els);
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use proptest::prelude::*;
+
     use super::*;
     use crate::TERMINATED;
 
@@ -380,6 +413,271 @@ pub(crate) mod tests {
         let mut encoder = BlockEncoder::new();
         let input: Vec<u32> = vec![u32::MAX; COMPRESSION_BLOCK_SIZE];
         encoder.compress_vint_unsorted(&input);
+    }
+
+    /// One step of a decode sequence.
+    #[derive(Debug, Clone)]
+    enum Step {
+        BitpackedSorted {
+            first: u32,
+            gaps: Vec<u32>,
+            offset: u32,
+        },
+        BitpackedUnsorted {
+            vals: Vec<u32>,
+        },
+        VintSorted {
+            gaps: Vec<u32>,
+            offset: u32,
+            padding: u32,
+        },
+        VintUnsorted {
+            vals: Vec<u32>,
+            padding: u32,
+        },
+        VintUntilEnd {
+            vals: Vec<u32>,
+        },
+    }
+
+    /// The decoder under test and a model of it that fills every slot, as the code did before
+    /// the high-water mark: `slots` holds the value of each of the 128 slots.
+    struct Model {
+        slots: [u32; COMPRESSION_BLOCK_SIZE],
+        len: usize,
+    }
+
+    fn apply(decoder: &mut BlockDecoder, model: &mut Model, step: &Step) {
+        let mut encoder = BlockEncoder::new();
+        match step {
+            Step::BitpackedSorted {
+                first,
+                gaps,
+                offset,
+            } => {
+                // A strictly increasing block of 128 values, all above `offset`.
+                let mut vals = Vec::with_capacity(COMPRESSION_BLOCK_SIZE);
+                let mut cur = offset + first;
+                for gap in gaps.iter().cycle().take(COMPRESSION_BLOCK_SIZE) {
+                    vals.push(cur);
+                    cur += gap + 1;
+                }
+                let (num_bits, compressed) = encoder.compress_block_sorted(&vals, *offset);
+                decoder.uncompress_block_sorted(compressed, *offset, num_bits, true);
+                model.slots.copy_from_slice(&vals);
+                model.len = COMPRESSION_BLOCK_SIZE;
+            }
+            Step::BitpackedUnsorted { vals } => {
+                let vals: Vec<u32> = vals
+                    .iter()
+                    .cycle()
+                    .take(COMPRESSION_BLOCK_SIZE)
+                    .copied()
+                    .collect();
+                let (num_bits, compressed) = encoder.compress_block_unsorted(&vals, false);
+                decoder.uncompress_block_unsorted(compressed, num_bits, false);
+                model.slots.copy_from_slice(&vals);
+                model.len = COMPRESSION_BLOCK_SIZE;
+            }
+            Step::VintSorted {
+                gaps,
+                offset,
+                padding,
+            } => {
+                let mut cur = *offset;
+                let vals: Vec<u32> = gaps
+                    .iter()
+                    .map(|gap| {
+                        cur += gap;
+                        cur
+                    })
+                    .collect();
+                let compressed = encoder.compress_vint_sorted(&vals, *offset);
+                decoder.uncompress_vint_sorted(compressed, *offset, vals.len(), *padding);
+                model.slots = [*padding; COMPRESSION_BLOCK_SIZE];
+                model.slots[..vals.len()].copy_from_slice(&vals);
+                model.len = vals.len();
+            }
+            Step::VintUnsorted { vals, padding } => {
+                let compressed = encoder.compress_vint_unsorted(vals);
+                decoder.uncompress_vint_unsorted(compressed, vals.len(), *padding);
+                model.slots = [*padding; COMPRESSION_BLOCK_SIZE];
+                model.slots[..vals.len()].copy_from_slice(vals);
+                model.len = vals.len();
+            }
+            Step::VintUntilEnd { vals } => {
+                let compressed = encoder.compress_vint_unsorted(vals);
+                decoder.uncompress_vint_unsorted_until_end(compressed);
+                // This decode does not pad: the slots after the values keep what they held.
+                model.slots[..vals.len()].copy_from_slice(vals);
+                model.len = vals.len();
+            }
+        }
+    }
+
+    fn assert_matches_model(decoder: &BlockDecoder, model: &Model, context: &str) {
+        assert_eq!(decoder.output_len, model.len, "{context}: output_len");
+        for i in 0..COMPRESSION_BLOCK_SIZE {
+            assert_eq!(decoder.output(i), model.slots[i], "{context}: slot {i}");
+        }
+    }
+
+    fn new_model(val: u32) -> Model {
+        Model {
+            slots: [val; COMPRESSION_BLOCK_SIZE],
+            len: 0,
+        }
+    }
+
+    fn vint_unsorted(len: usize, padding: u32) -> Step {
+        let vals = (0..len as u32).map(|i| 1 + i * 37 % 300).collect();
+        Step::VintUnsorted { vals, padding }
+    }
+
+    fn vint_sorted(len: usize, offset: u32, padding: u32) -> Step {
+        let gaps = (0..len as u32).map(|i| 1 + i * 13 % 70).collect();
+        Step::VintSorted {
+            gaps,
+            offset,
+            padding,
+        }
+    }
+
+    /// Block lengths in the order a decoder meets them: a long decode then a short one, a block
+    /// of one, a full block of 128 and an empty one.  After each decode, all 128 slots match the
+    /// model that fills every slot.
+    #[test]
+    fn test_vint_decode_sequences_keep_every_slot_padded() {
+        use Step::*;
+        let sequences: Vec<(&str, Vec<Step>)> = vec![
+            (
+                "a short block after a long block (tf)",
+                vec![vint_unsorted(127, 1), vint_unsorted(3, 1)],
+            ),
+            (
+                "a short block after a long block (docs)",
+                vec![
+                    vint_sorted(127, 5, TERMINATED),
+                    vint_sorted(3, 9, TERMINATED),
+                ],
+            ),
+            (
+                "a block of 1 after a long block",
+                vec![vint_unsorted(100, 1), vint_unsorted(1, 1)],
+            ),
+            ("a block of 1 first", vec![vint_sorted(1, 0, TERMINATED)]),
+            (
+                "a block of 1 after a block of 1",
+                vec![vint_sorted(1, 2, TERMINATED), vint_sorted(1, 7, TERMINATED)],
+            ),
+            (
+                "a full vint block (the largest the tail holds is 127) then 0",
+                vec![vint_unsorted(127, 1), vint_unsorted(0, 1)],
+            ),
+            ("the lengths 127, 3, 100, 1, 127, 0", {
+                [127, 3, 100, 1, 127, 0]
+                    .iter()
+                    .map(|&len| vint_sorted(len, 3, TERMINATED))
+                    .collect()
+            }),
+            (
+                "a bitpacked block then a short vint block",
+                vec![
+                    BitpackedSorted {
+                        first: 1,
+                        gaps: vec![0, 2, 5],
+                        offset: 0,
+                    },
+                    vint_sorted(2, 4, TERMINATED),
+                ],
+            ),
+            (
+                "a bitpacked block of values then a short block (tf)",
+                vec![
+                    BitpackedUnsorted {
+                        vals: vec![9, 8, 7, 0],
+                    },
+                    vint_unsorted(4, 1),
+                ],
+            ),
+            (
+                "the padding value changes",
+                vec![
+                    vint_unsorted(10, 1),
+                    vint_unsorted(3, 77),
+                    vint_unsorted(20, 1),
+                ],
+            ),
+            (
+                "an until-end decode keeps the slots after it",
+                vec![
+                    vint_unsorted(50, 1),
+                    VintUntilEnd {
+                        vals: vec![4, 5, 6],
+                    },
+                    vint_unsorted(2, 1),
+                ],
+            ),
+        ];
+        for (name, steps) in sequences {
+            for initial in [0, TERMINATED] {
+                let mut decoder = BlockDecoder::with_val(initial);
+                let mut model = new_model(initial);
+                assert_matches_model(&decoder, &model, name);
+                for (i, step) in steps.iter().enumerate() {
+                    apply(&mut decoder, &mut model, step);
+                    assert_matches_model(&decoder, &model, &format!("{name}, step {i}"));
+                }
+            }
+        }
+    }
+
+    fn step_strategy() -> impl Strategy<Value = Step> {
+        let padding = prop_oneof![Just(1u32), Just(TERMINATED), Just(0u32), any::<u32>()];
+        // Gaps small enough that 128 of them never overflow a u32.
+        let gaps = |max_len: usize| proptest::collection::vec(0u32..100_000, 0..=max_len);
+        prop_oneof![
+            (
+                1u32..1000,
+                gaps(8).prop_filter("non-empty", |g| !g.is_empty()),
+                0u32..1000
+            )
+                .prop_map(|(first, gaps, offset)| Step::BitpackedSorted {
+                    first,
+                    gaps,
+                    offset
+                }),
+            proptest::collection::vec(any::<u32>(), 1..=8)
+                .prop_map(|vals| Step::BitpackedUnsorted { vals }),
+            (gaps(127), 0u32..1000, padding.clone()).prop_map(|(gaps, offset, padding)| {
+                Step::VintSorted {
+                    gaps,
+                    offset,
+                    padding,
+                }
+            }),
+            (proptest::collection::vec(any::<u32>(), 0..=127), padding)
+                .prop_map(|(vals, padding)| Step::VintUnsorted { vals, padding }),
+            proptest::collection::vec(any::<u32>(), 1..=127)
+                .prop_map(|vals| Step::VintUntilEnd { vals }),
+        ]
+    }
+
+    proptest! {
+        /// After any sequence of decodes of any kind and length, every one of the 128 slots and
+        /// `output_len` equal those of a model that fills all 128 slots on each decode.
+        #[test]
+        fn test_decode_sequences_match_a_model_that_fills_every_slot(
+            initial in prop_oneof![Just(0u32), Just(TERMINATED)],
+            steps in proptest::collection::vec(step_strategy(), 1..24),
+        ) {
+            let mut decoder = BlockDecoder::with_val(initial);
+            let mut model = new_model(initial);
+            for (i, step) in steps.iter().enumerate() {
+                apply(&mut decoder, &mut model, step);
+                assert_matches_model(&decoder, &model, &format!("step {i}: {step:?}"));
+            }
+        }
     }
 }
 
