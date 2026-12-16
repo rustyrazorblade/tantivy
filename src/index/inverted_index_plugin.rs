@@ -553,6 +553,8 @@ fn write_postings_for_field(
     debug_time!("write-postings-for-field");
     let mut positions_buffer: Vec<u32> = Vec::with_capacity(1_000);
     let mut delta_computer = DeltaComputer::new();
+    // NEGATIVE CONTROL: shift one position of the second input by one.  Never merge this.
+    let mut control_shifted = false;
 
     let mut max_term_ords: Vec<TermOrdinal> = Vec::new();
 
@@ -657,6 +659,12 @@ fn write_postings_for_field(
                         positions_buffer.clear();
                         0
                     };
+                    if segment_ord == 1 && !control_shifted {
+                        if let Some(last) = positions_buffer.last_mut() {
+                            *last += 1;
+                            control_shifted = true;
+                        }
+                    }
                     let delta_positions = delta_computer.compute_delta(&positions_buffer);
                     field_serializer.write_doc(doc, term_freq, delta_positions);
                     postings.advance();
