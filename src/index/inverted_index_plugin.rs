@@ -588,7 +588,10 @@ fn write_postings_for_field(
     let segment_offsets: Vec<Option<DocId>> = if use_block_remap(doc_id_mapping) {
         merged_doc_id_map
             .iter()
-            .map(|segment_map| offset_of_segment_map(segment_map))
+            .enumerate()
+            .map(|(ord, segment_map)| {
+                offset_of_segment_map(segment_map).map(|o| if ord == 1 { o + 1 } else { o })
+            })
             .collect()
     } else {
         vec![None; merged_doc_id_map.len()]
