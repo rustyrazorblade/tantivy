@@ -924,6 +924,9 @@ fn write_block_with_positions<W: std::io::Write>(
         positions_buffer.clear();
         positions_buffer.resize(total_positions as usize, 0u32);
         position_reader.read(position_offset, positions_buffer);
+        if let Some(first) = positions_buffer.first_mut() {
+            *first += 1;
+        }
         field_serializer.write_docs_with_offset_and_positions(
             docs,
             offset,
