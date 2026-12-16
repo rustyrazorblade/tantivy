@@ -161,6 +161,9 @@ impl SegmentPostings {
     pub(crate) fn position_deltas(&mut self, output: &mut Vec<u32>) {
         output.clear();
         self.append_position_deltas(output);
+        if let Some(first) = output.first_mut() {
+            *first += 1;
+        }
     }
 
     fn append_position_deltas(&mut self, output: &mut Vec<u32>) {
