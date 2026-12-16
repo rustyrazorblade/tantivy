@@ -78,7 +78,7 @@ impl<W: io::Write> PositionSerializer<W> {
                 .compress_vint_unsorted(&self.block[..self.block_len]);
             self.positions_buffer.extend_from_slice(block_vint_encoded);
         }
-        self.block_len = 0;
+        // NEGATIVE CONTROL: the length is not reset after a block is written.
     }
 
     /// Close the positions for the current term.
