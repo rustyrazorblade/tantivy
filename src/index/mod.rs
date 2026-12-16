@@ -14,6 +14,8 @@ mod segment_reader;
 #[cfg(test)]
 mod own_merge_support;
 #[cfg(test)]
+mod own_positions_blocks;
+#[cfg(test)]
 mod own_stacked_offsets;
 
 pub(crate) use self::index::{builtin_plugins, list_segment_files};
